@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bt-pan"
+version = "0.1.0"
+description = "Bluetooth PAN gateway and client management for Linux"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Chris Watkins", email = "chris@watkinslabs.com" }]
+keywords = ["bluetooth", "pan", "nap", "tethering", "bluez"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Networking",
+]
+dependencies = [
+    "click>=8.0",
+    "dbus-python>=1.2",
+    "PyGObject>=3.40",
+]
+
+[project.optional-dependencies]
+dev = ["ruff", "mypy", "pytest"]
+build = ["build", "twine"]
+
+[project.urls]
+Homepage = "https://github.com/chris17453/bt-nap"
+Repository = "https://github.com/chris17453/bt-nap"
+Issues = "https://github.com/chris17453/bt-nap/issues"
+
+[project.scripts]
+btpan = "btpan.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"

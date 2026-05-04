@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# bt-pan-status — verify that a Bluetooth PAN gateway (or client) is healthy.
+# Auto-detects role from installed systemd units; pass `server` or `client`
+# to override.
+#
+# What "broadcasting" means here:
+#   - bluetoothd is running
+#   - the adapter is Powered, Discoverable, Pairable
+#   - the NAP UUID (0x1116, "Network Access Point") is in the SDP record
+#   - the bt-nap-server helper holds the registration on D-Bus
+# All four together = a remote scan will see this device AND offer NAP.
+
+set -u
+
+G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; B=$'\e[1m'; D=$'\e[2m'; N=$'\e[0m'
+[[ -t 1 ]] || { G=""; Y=""; R=""; B=""; D=""; N=""; }
+
+FAIL=0
+ok()   { printf " ${G}OK${N}  %s\n" "$*"; }
+warn() { printf " ${Y}!!${N}  %s\n" "$*"; }
+bad()  { printf " ${R}XX${N}  %s\n" "$*"; FAIL=1; }
+info() { printf " ${D}..${N}  %s\n" "$*"; }
+hdr()  { printf "\n${B}== %s ==${N}\n" "$*"; }
+
+is_active() { systemctl is-active --quiet "$1"; }
+prop()      { grep -E "^[[:space:]]*$1:[[:space:]]" <<<"$2" | awk '{print $2}' | head -1; }
+
+ROLE="${1:-auto}"
+if [[ "$ROLE" == "auto" ]]; then
+    if   [[ -f /etc/systemd/system/bt-nap-server.service ]]; then ROLE=server
+    elif [[ -f /etc/systemd/system/bt-nap-client.service ]]; then ROLE=client
+    else ROLE=server; fi
+fi
+info "role: $ROLE"
+
+# ---------------- common ----------------
+hdr "Bluetooth stack"
+if is_active bluetooth; then ok "bluetooth.service active"; else bad "bluetooth.service not active"; fi
+
+if ! command -v bluetoothctl >/dev/null; then
+    bad "bluetoothctl not installed"
+    exit 1
+fi
+
+ADAPTER_OUT="$(bluetoothctl show 2>/dev/null || true)"
+if [[ -z "$ADAPTER_OUT" ]]; then
+    bad "no Bluetooth adapter visible to BlueZ"
+    exit 1
+fi
+
+MAC=$(awk '/^Controller / {print $2; exit}' <<<"$ADAPTER_OUT")
+ALIAS=$(awk -F': ' '/^[[:space:]]*Alias:/ {print $2; exit}' <<<"$ADAPTER_OUT")
+POWER=$(prop Powered      "$ADAPTER_OUT")
+DISC=$( prop Discoverable "$ADAPTER_OUT")
+PAIR=$( prop Pairable     "$ADAPTER_OUT")
+HAS_NAP=$(grep -c "Network Access Point" <<<"$ADAPTER_OUT" || true)
+
+hdr "Adapter $MAC ($ALIAS)"
+[[ "$POWER" == "yes" ]] && ok "Powered=yes" || bad "Powered=$POWER"
+
+# rfkill: a soft-block kills broadcasting silently
+if command -v rfkill >/dev/null; then
+    if rfkill list bluetooth | grep -q "Soft blocked: yes"; then
+        bad "rfkill SOFT-BLOCKS Bluetooth — run: rfkill unblock bluetooth"
+    fi
+    if rfkill list bluetooth | grep -q "Hard blocked: yes"; then
+        bad "rfkill HARD-BLOCKS Bluetooth — toggle the hardware switch"
+    fi
+fi
+
+# ---------------- server ----------------
+if [[ "$ROLE" == "server" ]]; then
+    [[ "$DISC" == "yes" ]] && ok "Discoverable=yes" || bad "Discoverable=$DISC (clients won't see this device on scan)"
+    [[ "$PAIR" == "yes" ]] && ok "Pairable=yes"     || bad "Pairable=$PAIR"
+    if (( HAS_NAP > 0 )); then
+        ok "NAP UUID advertised (\"Network Access Point\")  -- BROADCASTING"
+    else
+        bad "NAP UUID NOT in SDP record -- adapter is not advertising NAP"
+    fi
+
+    hdr "Gateway services"
+    for u in bt-pan-bridge bt-pan-nft bt-pan-dnsmasq bt-nap-server; do
+        if is_active "$u"; then ok "$u.service active"; else bad "$u.service not active"; fi
+    done
+
+    hdr "Bridge + forwarding"
+    BRIDGE=$(awk '/^ExecStart=.*bt-nap-server/ {print $NF}' /etc/systemd/system/bt-nap-server.service 2>/dev/null)
+    BRIDGE="${BRIDGE:-pan0}"
+    if ip -br link show "$BRIDGE" >/dev/null 2>&1; then
+        BRIDGE_LINE=$(ip -4 -br addr show "$BRIDGE")
+        BRIDGE_IP=$(awk '{print $3}' <<<"$BRIDGE_LINE")
+        STATE=$(awk '{print $2}' <<<"$BRIDGE_LINE")
+        if [[ "$STATE" == "UP" || "$STATE" == "UNKNOWN" ]]; then
+            ok "$BRIDGE up @ ${BRIDGE_IP:-no-ip}"
+        else
+            bad "$BRIDGE state=$STATE (no IP=$BRIDGE_IP)"
+        fi
+    else
+        bad "$BRIDGE interface missing"
+    fi
+
+    FWD=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo 0)
+    [[ "$FWD" == "1" ]] && ok "net.ipv4.ip_forward=1" || bad "net.ipv4.ip_forward=$FWD"
+
+    if command -v nft >/dev/null && nft list table inet bt-pan >/dev/null 2>&1; then
+        ok "nftables table inet bt-pan loaded (NAT + forward)"
+    else
+        bad "nftables table inet bt-pan missing -- traffic from clients won't be NATed"
+    fi
+
+    if command -v ss >/dev/null && ss -lnup 2>/dev/null | grep -q ':67[[:space:]]'; then
+        ok "DHCP server listening on UDP/67"
+    else
+        warn "DHCP UDP/67 not visible -- clients can connect but won't get a lease"
+    fi
+
+    hdr "Paired devices"
+    PAIRED=$( (bluetoothctl devices Paired 2>/dev/null || bluetoothctl paired-devices 2>/dev/null) | grep '^Device ' || true )
+    if [[ -z "$PAIRED" ]]; then
+        info "no paired devices yet -- run install-client.sh on the client"
+    else
+        while read -r _ devmac alias; do
+            DEVINFO=$(bluetoothctl info "$devmac" 2>/dev/null)
+            CONN=$(prop Connected "$DEVINFO")
+            TRUST=$(prop Trusted "$DEVINFO")
+            info "$devmac  $alias  Connected=$CONN  Trusted=$TRUST"
+        done <<<"$PAIRED"
+    fi
+
+    hdr "Active client links"
+    SLAVES=$(ls "/sys/class/net/$BRIDGE/brif" 2>/dev/null || true)
+    if [[ -z "$SLAVES" ]]; then
+        info "no bnep* enslaved to $BRIDGE -- no clients connected right now"
+    else
+        for s in $SLAVES; do
+            ok "$s enslaved (mac=$(cat "/sys/class/net/$s/address" 2>/dev/null))"
+        done
+    fi
+
+    hdr "DHCP leases"
+    found=0
+    for L in /var/lib/misc/dnsmasq.leases /var/lib/dnsmasq/dnsmasq.leases; do
+        [[ -s "$L" ]] || continue
+        found=1
+        awk '{printf "    %s  %-17s  %s\n", $2, $3, $4}' "$L"
+    done
+    (( found )) || info "no leases recorded yet"
+
+# ---------------- client ----------------
+elif [[ "$ROLE" == "client" ]]; then
+    SERVER_MAC=$(awk '/^ExecStart=/ {print $NF}' /etc/systemd/system/bt-nap-client.service 2>/dev/null || true)
+
+    hdr "Client service"
+    if is_active bt-nap-client; then ok "bt-nap-client.service active"; else bad "bt-nap-client.service not active"; fi
+
+    if [[ -n "$SERVER_MAC" ]]; then
+        hdr "Server $SERVER_MAC"
+        DEVINFO=$(bluetoothctl info "$SERVER_MAC" 2>/dev/null || true)
+        if [[ -z "$DEVINFO" ]]; then
+            bad "no info for $SERVER_MAC -- not paired or out of range"
+        else
+            for p in Paired Trusted Connected; do
+                v=$(prop "$p" "$DEVINFO")
+                if [[ "$v" == "yes" ]]; then ok "$p=yes"; else bad "$p=$v"; fi
+            done
+            if grep -q "Network Access Point" <<<"$DEVINFO"; then
+                ok "server advertises NAP -- gateway IS broadcasting"
+            else
+                bad "server does NOT advertise NAP -- gateway is not broadcasting (or stale cache)"
+            fi
+        fi
+    else
+        warn "could not determine server MAC from bt-nap-client.service"
+    fi
+
+    hdr "bnep0 interface"
+    if ip link show bnep0 >/dev/null 2>&1; then
+        BNEP_LINE=$(ip -4 -br addr show bnep0)
+        BNEP_IP=$(awk '{print $3}' <<<"$BNEP_LINE")
+        if [[ -n "$BNEP_IP" ]]; then
+            ok "bnep0 has IP $BNEP_IP"
+        else
+            bad "bnep0 has no IPv4 (DHCP did not complete)"
+        fi
+    else
+        bad "bnep0 not present -- NAP Connect() did not succeed"
+    fi
+
+    hdr "Reachability"
+    GW=$(ip -4 route show default dev bnep0 2>/dev/null | awk '/default/ {print $3; exit}')
+    [[ -n "$GW" ]] && info "default via bnep0: $GW" || info "no default route via bnep0 (your normal route may still apply)"
+    if [[ -n "$GW" ]] && ping -c1 -W2 "$GW" >/dev/null 2>&1; then
+        ok "ping gateway $GW"
+    elif [[ -n "$GW" ]]; then
+        bad "no ping reply from $GW"
+    fi
+    if ping -c1 -W3 -I bnep0 1.1.1.1 >/dev/null 2>&1; then
+        ok "internet reachable via bnep0 (1.1.1.1)"
+    else
+        warn "1.1.1.1 not reachable via bnep0"
+    fi
+fi
+
+echo
+if (( FAIL == 0 )); then
+    printf "${G}${B}all checks passed${N}\n"
+else
+    printf "${R}${B}some checks failed${N} -- see XX lines above\n"
+fi
+exit "$FAIL"
